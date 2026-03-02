@@ -1,0 +1,131 @@
+ pipeline {
+    agent any
+
+    parameters {
+        booleanParam(
+            name: 'ROLLBACK_ONLY',
+            defaultValue: false,
+            description: 'Execute manual rollback only'
+        )
+    }
+
+    environment {
+        IMAGE_NAME = "report-service"
+        CONTAINER_NAME = "report-service"
+        HEALTH_URL = "http://localhost:8081/health"
+        VERSION_FILE = "last_successful_build.txt"
+    }
+
+    stages {
+
+        stage('Manual Rollback') {
+            when {
+                expression { params.ROLLBACK_ONLY == true }
+            }
+            steps {
+                script {
+                    if (!fileExists(env.VERSION_FILE)) {
+                        error("No previous version found")
+                    }
+
+                    def previousBuild = readFile(env.VERSION_FILE).trim()
+
+                    sh """
+                    docker rm -f ${CONTAINER_NAME} || true
+                    docker run -d \
+                      -p 8081:5000 \
+                      --name ${CONTAINER_NAME} \
+                      ${IMAGE_NAME}:${previousBuild}
+                    """
+
+                    echo "Rollback to version ${previousBuild} completed"
+                }
+            }
+        }
+
+        stage('Test') {
+            when {
+                expression { params.ROLLBACK_ONLY == false }
+            }
+            steps {
+                sh '''
+                python3 -m venv venv
+                . venv/bin/activate
+                pip install -r requirements.txt
+                pytest
+                '''
+            }
+        }
+
+        stage('Build') {
+            when {
+                expression { params.ROLLBACK_ONLY == false }
+            }
+            steps {
+                sh '''
+                docker build -t $IMAGE_NAME:${BUILD_NUMBER} .
+                '''
+            }
+        }
+
+        stage('Deploy & Health-check') {
+            when {
+                expression { params.ROLLBACK_ONLY == false }
+            }
+            steps {
+                script {
+
+                    def previousBuild = ""
+                    if (fileExists(env.VERSION_FILE)) {
+                        previousBuild = readFile(env.VERSION_FILE).trim()
+                    }
+
+                    try {
+
+                        sh """
+                        docker rm -f ${CONTAINER_NAME} || true
+                        docker run -d \
+                          -p 8081:5000 \
+                          --name ${CONTAINER_NAME} \
+                          ${IMAGE_NAME}:${BUILD_NUMBER}
+                        """
+
+                        sleep 5
+
+                        sh "curl -f ${HEALTH_URL}"
+
+                        writeFile file: env.VERSION_FILE, text: "${BUILD_NUMBER}"
+                        echo "Deployment successful"
+
+                    } catch (err) {
+
+                        echo "Health-check failed. Rolling back..."
+
+                        sh "docker rm -f ${CONTAINER_NAME} || true"
+
+                        if (previousBuild) {
+                            sh """
+                            docker run -d \
+                              -p 8081:5000 \
+                              --name ${CONTAINER_NAME} \
+                              ${IMAGE_NAME}:${previousBuild}
+                            """
+                            echo "Rollback to ${previousBuild} completed"
+                        }
+
+                        error("Deployment failed and rollback executed")
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "PIPELINE SUCCESS"
+        }
+        failure {
+            echo "PIPELINE FAILED"
+        }
+    }
+}
